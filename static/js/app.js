@@ -14,6 +14,7 @@ const state = {
   config:     {},
   pacienteActivo: null,
 };
+const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || '';
 
 // ─── Init ────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', async () => {
@@ -22,18 +23,18 @@ document.addEventListener('DOMContentLoaded', async () => {
   setupPatientSearch();
   setupSummaryUpdates();
   setupFieldErrorClearing(); // ← agregado
-  await cargarCategorias();
   initFecha();
-  await loadAll();
+  cargarCategorias();
+  loadAll();
 });
 
 async function loadAll() {
   try {
     const [med, enf, pac, cfg] = await Promise.all([
-      api('/api/medicos'),
-      api('/api/enfermeros'),
-      api('/api/pacientes'),
-      api('/api/config'),
+      api('api/medicos'),
+      api('api/enfermeros'),
+      api('api/pacientes'),
+      api('api/config'),
     ]);
     state.medicos    = med;
     state.enfermeros = enf;
@@ -50,14 +51,10 @@ async function loadAll() {
     updateSummary();
     renderPersonal();
 
-    try {
-      const pdfStatus = await api('/api/pdf-status');
-      if (!pdfStatus.can_convert) {
-        toast('⚠ Sin conversor PDF', 'Instala LibreOffice para exportar PDF con el diseño de la plantilla', 'warn');
-      }
-    } catch(e) { /* no crítico */ }
-
-    checkForUpdates();
+    scheduleBackgroundTask(() => {
+      checkPdfStatus();
+      checkForUpdates();
+    });
 
   } catch(e) {
     console.error('loadAll error:', e);
@@ -65,12 +62,33 @@ async function loadAll() {
   }
 }
 
+function scheduleBackgroundTask(task) {
+  if ('requestIdleCallback' in window) {
+    window.requestIdleCallback(task, { timeout: 2500 });
+  } else {
+    window.setTimeout(task, 400);
+  }
+}
+
+async function checkPdfStatus() {
+  try {
+    const pdfStatus = await api('api/pdf-status');
+    if (!pdfStatus.can_convert) {
+      toast('⚠ Sin conversor PDF', 'Instala LibreOffice para exportar PDF con el diseño de la plantilla', 'warn');
+    }
+  } catch(e) { /* no crítico */ }
+}
+
 async function cerrarAplicacion() {
   if (!confirm('¿Desea cerrar el sistema?')) return;
   try {
-    const r = await fetch('/api/salir', { method: 'POST' });
+    const r = await fetch('api/salir', {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': csrfToken },
+    });
     const data = await r.json();
-    if (data.ok) window.close();
+    if (data.redirect_url) window.location.assign(data.redirect_url);
+    else if (data.ok) window.close();
   } catch(e) { console.error(e); }
 }
 
@@ -81,6 +99,7 @@ async function api(url, method = 'GET', body = null) {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body);
   }
+  if (method !== 'GET') opts.headers['X-CSRF-Token'] = csrfToken;
   const r = await fetch(url, opts);
   if (!r.ok) {
     const err = await r.json().catch(() => ({ error: r.statusText }));
@@ -116,7 +135,7 @@ function toggleSidebar() {
 // ─── Categorías y plantillas ──────────────────────
 async function cargarCategorias() {
   try {
-    const response = await fetch('/api/plantillas');
+    const response = await fetch('api/plantillas');
     if (!response.ok) throw new Error('No se pudieron cargar las plantillas');
     const plantillasPorCategoria = await response.json();
     state.plantillas = plantillasPorCategoria;
@@ -210,7 +229,7 @@ function setupPatientSearch() {
     const q = searchInput.value.trim();
     if (!q) { searchDrop.classList.add('hidden'); return; }
     try {
-      const items = await api(`/api/pacientes/search?q=${encodeURIComponent(q)}`);
+      const items = await api(`api/pacientes/search?q=${encodeURIComponent(q)}`);
       renderPatientDrop(searchDrop, items, searchInput);
     } catch(e) { console.error(e); }
   }, 250);
@@ -341,7 +360,7 @@ function openPatientModal(patientId = null) {
       document.getElementById('pmFirmaFilename').value = paciente.firma || '';
       if (paciente.firma) {
         const img = document.getElementById('pmFirmaPreview');
-        img.src = `/api/firma-img/${encodeURIComponent(paciente.firma)}`;
+        img.src = `api/firma-img/${encodeURIComponent(paciente.firma)}`;
         img.classList.remove('hidden');
         document.getElementById('pmFirmaPlaceholder').style.display = 'none';
       }
@@ -357,7 +376,7 @@ function openPatientModal(patientId = null) {
           document.getElementById('pmAcudienteFirmaFilename').value = paciente.acudiente.firma || '';
           if (paciente.acudiente.firma) {
             const img = document.getElementById('pmAcudienteFirmaPreview');
-            img.src = `/api/firma-img/${encodeURIComponent(paciente.acudiente.firma)}`;
+            img.src = `api/firma-img/${encodeURIComponent(paciente.acudiente.firma)}`;
             img.classList.remove('hidden');
             document.getElementById('pmAcudienteFirmaPlaceholder').style.display = 'none';
           }
@@ -435,7 +454,11 @@ async function handlePmFirma(tipo, input) {
   const fd = new FormData();
   fd.append('file', file);
   try {
-    const r = await fetch('/api/upload-firma', { method: 'POST', body: fd });
+    const r = await fetch('api/upload-firma', {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': csrfToken },
+      body: fd,
+    });
     const data = await r.json();
     if (!data.ok) throw new Error(data.error);
     const cfg = {
@@ -445,7 +468,7 @@ async function handlePmFirma(tipo, input) {
     const { prev, ph, fn } = cfg[tipo];
     document.getElementById(fn).value = data.filename;
     const img = document.getElementById(prev);
-    img.src = `/api/firma-img/${encodeURIComponent(data.filename)}`;
+    img.src = `api/firma-img/${encodeURIComponent(data.filename)}`;
     img.classList.remove('hidden');
     document.getElementById(ph).style.display = 'none';
     toast('Firma cargada', `Firma de ${tipo} subida correctamente`, 'success');
@@ -502,10 +525,13 @@ async function savePatient() {
   try {
     const pmId = document.getElementById('pmId').value;
     const method = pmId ? 'PUT' : 'POST';
-    const url = pmId ? `/api/pacientes/${pmId}` : '/api/pacientes';
+    const url = pmId ? `api/pacientes/${pmId}` : 'api/pacientes';
     const r = await fetch(url, {
       method,
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'X-CSRF-Token': csrfToken,
+      },
       body: JSON.stringify(payload),
     });
     const data = await r.json();
@@ -578,7 +604,7 @@ async function generarConsentimiento() {
   }
 
   try {
-    const result = await api('/api/generar', 'POST', payload);
+    const result = await api('api/generar', 'POST', payload);
     showResult(true, result.message, result.pdf || result.docx);
     toast('¡Listo!', result.message, 'success');
     loadStats();
@@ -716,7 +742,7 @@ function renderPacientes() {
 
 async function refreshPacientes() {
   try {
-    state.pacientes = await api('/api/pacientes');
+    state.pacientes = await api('api/pacientes');
     renderPacientes();
   } catch(e) {
     toast('Error', 'No se pudo cargar la lista de pacientes', 'error');
@@ -726,7 +752,7 @@ async function refreshPacientes() {
 async function deletePaciente(id) {
   if (!confirm('¿Eliminar este paciente?')) return;
   try {
-    await api(`/api/pacientes/${id}`, 'DELETE');
+    await api(`api/pacientes/${id}`, 'DELETE');
     await refreshPacientes();
     toast('Paciente eliminado', '', 'success');
   } catch(e) {
@@ -748,7 +774,7 @@ function renderTable(tbodyId, rows, tipo) {
       <td>${escHtml(row.nombre)}</td>
       <td><code style="font-family:var(--mono);font-size:12px;color:var(--text2)">${escHtml(row.cedula)}</code></td>
       <td>${row.firma
-        ? `<img src="/api/firma-img/${encodeURIComponent(row.firma)}" class="firma-thumb" onerror="this.style.display='none'">`
+        ? `<img src="api/firma-img/${encodeURIComponent(row.firma)}" class="firma-thumb" onerror="this.style.display='none'">`
         : '<span class="no-firma">Sin firma</span>'}</td>
       <td><div class="table-actions">
         <button class="btn btn-sm btn-ghost btn-icon" onclick="openModal('${tipo}',${idx})" title="Editar">✏️</button>
@@ -777,7 +803,7 @@ function openModal(tipo, idx = null) {
       if (row.firma) {
         document.getElementById('modalFirmaFilename').value = row.firma;
         const img = document.getElementById('modalFirmaPreview');
-        img.src = `/api/firma-img/${encodeURIComponent(row.firma)}`;
+        img.src = `api/firma-img/${encodeURIComponent(row.firma)}`;
         img.classList.remove('hidden');
         document.getElementById('modalFirmaPlaceholder').style.display = 'none';
       }
@@ -797,12 +823,16 @@ async function handleModalFirma(input) {
   const fd = new FormData();
   fd.append('file', file);
   try {
-    const r    = await fetch('/api/upload-firma', { method: 'POST', body: fd });
+    const r = await fetch('api/upload-firma', {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': csrfToken },
+      body: fd,
+    });
     const data = await r.json();
     if (!data.ok) throw new Error(data.error);
     document.getElementById('modalFirmaFilename').value = data.filename;
     const img = document.getElementById('modalFirmaPreview');
-    img.src = `/api/firma-img/${data.filename}`;
+    img.src = `api/firma-img/${data.filename}`;
     img.classList.remove('hidden');
     document.getElementById('modalFirmaPlaceholder').style.display = 'none';
   } catch(e) {
@@ -821,13 +851,13 @@ async function savePersonal() {
 
   try {
     if (idx !== '') {
-      await api(`/api/${tipo}s/${idx}`, 'PUT', { nombre, cedula, firma });
+      await api(`api/${tipo}s/${idx}`, 'PUT', { nombre, cedula, firma });
       toast('Actualizado', `${nombre} actualizado`, 'success');
     } else {
-      await api(`/api/${tipo}s`, 'POST', { nombre, cedula, firma });
+      await api(`api/${tipo}s`, 'POST', { nombre, cedula, firma });
       toast('Agregado', `${nombre} agregado correctamente`, 'success');
     }
-    const [med, enf] = await Promise.all([api('/api/medicos'), api('/api/enfermeros')]);
+    const [med, enf] = await Promise.all([api('api/medicos'), api('api/enfermeros')]);
     state.medicos = med; state.enfermeros = enf;
     renderPersonal();
     closeModal();
@@ -839,8 +869,8 @@ async function savePersonal() {
 async function deletePersonal(tipo, idx) {
   if (!confirm('¿Eliminar este registro?')) return;
   try {
-    await api(`/api/${tipo}s/${idx}`, 'DELETE');
-    const [med, enf] = await Promise.all([api('/api/medicos'), api('/api/enfermeros')]);
+    await api(`api/${tipo}s/${idx}`, 'DELETE');
+    const [med, enf] = await Promise.all([api('api/medicos'), api('api/enfermeros')]);
     state.medicos = med; state.enfermeros = enf;
     renderPersonal();
     toast('Eliminado', 'Registro eliminado', 'success');
@@ -852,7 +882,7 @@ async function deletePersonal(tipo, idx) {
 // ─── Historial ───────────────────────────────────
 async function loadHistorial() {
   try {
-    state.historial = await api('/api/historial');
+    state.historial = await api('api/historial');
     renderHistorial(state.historial);
   } catch(e) {
     toast('Error', e.message, 'error');
@@ -891,13 +921,13 @@ function renderHistorial(rows) {
   });
 }
 
-function abrirPdf(idx) { window.open(`/api/historial/abrir/${idx}`, '_blank'); }
+function abrirPdf(idx) { window.open(`api/historial/abrir/${idx}`, '_blank'); }
 
 async function deleteHistorial(idx) {
   if (!confirm('¿Eliminar este registro del historial?')) return;
   try {
-    await api(`/api/historial/${idx}`, 'DELETE');
-    state.historial = await api('/api/historial');
+    await api(`api/historial/${idx}`, 'DELETE');
+    state.historial = await api('api/historial');
     renderHistorial(state.historial);
     toast('Eliminado', 'Registro eliminado del historial', 'success');
   } catch(e) { toast('Error', e.message, 'error'); }
@@ -906,14 +936,14 @@ async function deleteHistorial(idx) {
 async function clearHistorial() {
   if (!confirm('¿Vaciar todo el historial? Esta acción no se puede deshacer.')) return;
   try {
-    await api('/api/historial/clear', 'POST');
+    await api('api/historial/clear', 'POST');
     state.historial = [];
     renderHistorial([]);
     toast('Historial vaciado', '', 'success');
   } catch(e) { toast('Error', e.message, 'error'); }
 }
 
-function exportHistorial() { window.open('/api/historial/export', '_blank'); }
+function exportHistorial() { window.open('api/historial/export', '_blank'); }
 
 // ─── Settings ────────────────────────────────────
 async function saveSettings() {
@@ -925,10 +955,10 @@ async function saveSettings() {
     retention_days: parseInt(document.getElementById('retentionDays').value, 10) || 0, // ← agregado
   };
   
-  const pwd = document.getElementById('adminPassword').value.trim();
+  const pwd = document.getElementById('adminPassword')?.value.trim();
   if (pwd) cfg.admin_password = pwd;
   try {
-    await api('/api/config', 'POST', cfg);
+    await api('api/config', 'POST', cfg);
     Object.assign(state.config, cfg);
     toast('Configuración guardada', '', 'success');
   } catch(e) { toast('Error', e.message, 'error'); }
@@ -1046,7 +1076,7 @@ let updateDismissed = false;
 
 async function checkForUpdates() {
   try {
-    const st = await api('/api/check-update');
+    const st = await api('api/check-update');
     if (st.available && !updateDismissed) {
       document.getElementById('updateVersion').textContent = st.latest_version || '';
       document.getElementById('updateBanner').classList.remove('hidden');
@@ -1075,7 +1105,7 @@ async function handleUpdateClick() {
   progressWrap.classList.remove('hidden');
 
   try {
-    await api('/api/download-update', 'POST');
+    await api('api/download-update', 'POST');
     updatePollInterval = setInterval(pollUpdateStatus, 800);
   } catch(e) {
     toast('Error al actualizar', e.message, 'error');
@@ -1085,7 +1115,7 @@ async function handleUpdateClick() {
 
 async function pollUpdateStatus() {
   try {
-    const st = await api('/api/update-status');
+    const st = await api('api/update-status');
     const fill = document.getElementById('updateProgressFill');
     const text = document.getElementById('updateProgressText');
     const sub  = document.getElementById('updateSub');
@@ -1117,7 +1147,7 @@ async function pollUpdateStatus() {
 async function applyUpdate() {
   if (!confirm('La aplicación se cerrará para instalar la actualización. ¿Continuar?')) return;
   try {
-    await api('/api/apply-update', 'POST');
+    await api('api/apply-update', 'POST');
     document.body.innerHTML = '<div style="padding:40px;text-align:center;font-family:sans-serif">Instalando actualización... puedes cerrar esta ventana.</div>';
   } catch(e) {
     toast('Error', e.message, 'error');
@@ -1143,7 +1173,7 @@ async function toggleTheme() {
   const isDark = document.documentElement.dataset.theme !== 'dark';
   applyTheme(isDark);
   try {
-    await api('/api/config', 'POST', { appearance: isDark ? 'dark' : 'light' });
+    await api('api/config', 'POST', { appearance: isDark ? 'dark' : 'light' });
     state.config.appearance = isDark ? 'dark' : 'light';
   } catch(e) {
     toast('Error', 'No se pudo guardar el tema', 'error');
@@ -1153,7 +1183,7 @@ async function toggleTheme() {
 async function limpiarAhora() {
   if (!confirm('¿Eliminar ahora los PDF/DOCX locales que superen los días de retención configurados?')) return;
   try {
-    const r = await api('/api/limpiar-archivos', 'POST');
+    const r = await api('api/limpiar-archivos', 'POST');
     toast('Limpieza completada', `${r.eliminados} archivo(s) eliminado(s)`, 'success');
   } catch(e) {
     toast('Error', e.message, 'error');
@@ -1162,7 +1192,7 @@ async function limpiarAhora() {
 
 async function loadStats() {
   try {
-    const s = await api('/api/stats');
+    const s = await api('api/stats');
     document.getElementById('statHoy').textContent = s.hoy;
     document.getElementById('statMes').textContent = s.mes;
     const topEl = document.getElementById('statTopMedicos');
@@ -1180,7 +1210,7 @@ async function loadStats() {
 
 // ─── Import/Export Médicos y Enfermeros ─────────
 function exportPersonal(tipo) {
-  window.open(`/api/${tipo}s/export`, '_blank');
+  window.open(`api/${tipo}s/export`, '_blank');
 }
 
 async function handleImportPersonal(tipo, input) {
@@ -1199,7 +1229,11 @@ async function handleImportPersonal(tipo, input) {
   fd.append('modo', reemplazar ? 'reemplazar' : 'merge');
 
   try {
-    const r = await fetch(`/api/${tipo}s/import`, { method: 'POST', body: fd });
+    const r = await fetch(`api/${tipo}s/import`, {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': csrfToken },
+      body: fd,
+    });
     const data = await r.json();
     if (!r.ok) throw new Error(data.error || 'Error al importar');
 
@@ -1209,7 +1243,7 @@ async function handleImportPersonal(tipo, input) {
       toast('Importación completa', `${data.agregados} agregado(s), ${data.actualizados} actualizado(s)`, 'success');
     }
 
-    const [med, enf] = await Promise.all([api('/api/medicos'), api('/api/enfermeros')]);
+    const [med, enf] = await Promise.all([api('api/medicos'), api('api/enfermeros')]);
     state.medicos = med; state.enfermeros = enf;
     renderPersonal();
   } catch(e) {
@@ -1222,7 +1256,7 @@ async function handleImportPersonal(tipo, input) {
 // ─── Gestión de Plantillas ────────────────────────
 async function loadPlantillasList() {
   try {
-    state.plantillasList = await api('/api/plantillas/list');
+    state.plantillasList = await api('api/plantillas/list');
     renderPlantillasTable();
   } catch(e) {
     toast('Error', e.message, 'error');
@@ -1252,7 +1286,7 @@ function renderPlantillasTable() {
 
 async function populatePlantillaCategoriaDatalist() {
   try {
-    const categorias = await api('/api/plantillas/categorias');
+    const categorias = await api('api/plantillas/categorias');
     const dl = document.getElementById('plmCategoriaList');
     if (dl) dl.innerHTML = categorias.map(c => `<option value="${escHtml(c)}">`).join('');
   } catch(e) { /* no crítico */ }
@@ -1317,7 +1351,11 @@ async function savePlantilla() {
   if (file) fd.append('file', file);
 
   try {
-    const r = await fetch('/api/plantillas/save', { method: 'POST', body: fd });
+    const r = await fetch('api/plantillas/save', {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': csrfToken },
+      body: fd,
+    });
     const data = await r.json();
     if (!r.ok) throw new Error(data.error || 'Error al guardar la plantilla');
     toast('Plantilla guardada', `${nombre} (${categoria})`, 'success');
@@ -1333,7 +1371,7 @@ async function deletePlantilla(idx) {
   const p = state.plantillasList[idx];
   if (!confirm(`¿Eliminar la plantilla "${p.nombre}" de la categoría "${p.categoria}"? Esta acción no se puede deshacer.`)) return;
   try {
-    await api('/api/plantillas/delete', 'POST', { categoria: p.categoria, nombre: p.nombre });
+    await api('api/plantillas/delete', 'POST', { categoria: p.categoria, nombre: p.nombre });
     toast('Plantilla eliminada', '', 'success');
     await loadPlantillasList();
     await cargarCategorias();

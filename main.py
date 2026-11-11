@@ -19,6 +19,7 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from flask import Flask, render_template, request, jsonify, send_file, redirect, url_for
 from werkzeug.utils import secure_filename
+from .storage import postgres_compatible_sql, storage
 import signal
 
 
@@ -35,16 +36,25 @@ else:
     RESOURCE_DIR = BASE_DIR
 
 # Datos persistentes: permanecen fuera del ejecutable
-DATA_DIR       = BASE_DIR / "data"
-FIRMAS_DIR     = DATA_DIR / "firmas"
-OUTPUT_DIR     = BASE_DIR / "output"
-CONFIG_PATH    = DATA_DIR / "config.json"
-MEDICOS_CSV    = DATA_DIR / "medicos.csv"
-ENFERMEROS_CSV = DATA_DIR / "enfermeros.csv"
-HISTORIAL_CSV  = DATA_DIR / "historial.csv"
+LOCAL_STORAGE_DIR = Path(os.environ.get("CONSENTIMIENTOS_STORAGE_DIR", BASE_DIR))
 
 # Plantillas incluidas dentro del ejecutable
-TEMPLATES_DIR  = RESOURCE_DIR / "app_templates"
+LOCAL_TEMPLATES_DIR = Path(
+    os.environ.get("CONSENTIMIENTOS_TEMPLATES_DIR", RESOURCE_DIR / "app_templates")
+)
+STORAGE_DIR, TEMPLATES_DIR = storage.initialize(
+    LOCAL_STORAGE_DIR,
+    LOCAL_TEMPLATES_DIR,
+    RESOURCE_DIR / "app_templates",
+)
+DATA_DIR = STORAGE_DIR / "data"
+FIRMAS_DIR = DATA_DIR / "firmas"
+OUTPUT_DIR = STORAGE_DIR / "output"
+CONFIG_PATH = DATA_DIR / "config.json"
+MEDICOS_CSV = DATA_DIR / "medicos.csv"
+ENFERMEROS_CSV = DATA_DIR / "enfermeros.csv"
+HISTORIAL_CSV = DATA_DIR / "historial.csv"
+USE_POSTGRES = storage.backend == "r2"
 
 APP_VERSION = "v2.7.0"
 GITHUB_OWNER = "Bryant0523"
@@ -89,15 +99,21 @@ def load_config():
                 cfg = json.load(f)
                 for k, v in DEFAULT_CONFIG.items():
                     cfg.setdefault(k, v)
+                if USE_POSTGRES or not Path(cfg["output_folder"]).is_dir():
+                    cfg["output_folder"] = str(OUTPUT_DIR)
                 return cfg
-        except:
-            pass
+        except (OSError, json.JSONDecodeError):
+            if USE_POSTGRES:
+                raise
     save_config(DEFAULT_CONFIG)
     return dict(DEFAULT_CONFIG)
 
 def save_config(cfg):
+    if USE_POSTGRES:
+        cfg["output_folder"] = str(OUTPUT_DIR)
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=4, ensure_ascii=False)
+    storage.persist_path(CONFIG_PATH)
 
 # ─── CSV helpers ────────────────────────────────────────────────────────────
 def read_csv(path):
@@ -117,6 +133,8 @@ def write_csv(path, rows, fieldnames):
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(rows)
+    storage.persist_path(path)
+    storage.persist_path(path)
 
 def _leer_csv_import(file_storage):
     """Lee un CSV subido y devuelve lista de dicts con nombre/cedula/firma normalizados."""
@@ -189,13 +207,50 @@ ensure_csv(MEDICOS_CSV,    ["nombre", "cedula", "firma"])
 ensure_csv(ENFERMEROS_CSV, ["nombre", "cedula", "firma"])
 ensure_csv(HISTORIAL_CSV,  ["fecha", "hora", "paciente", "documento", "procedimiento", "medico", "enfermero", "archivo_pdf"])
 
-# ─── Pacientes (SQLite) ───────────────────────────────────────────────────
+# ─── Pacientes ──────────────────────────────────────────────────────────────
 PATIENTS_DB = DATA_DIR / "pacientes.db"
 
 def _row_to_dict(cursor, row):
     return {col[0]: row[idx] for idx, col in enumerate(cursor.description)}
 
+class _PostgresCursor:
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def execute(self, query, params=()):
+        self._cursor.execute(postgres_compatible_sql(query), params)
+        return self
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+
+class _PostgresConnection:
+    def __init__(self, connection):
+        self._connection = connection
+
+    def cursor(self):
+        return _PostgresCursor(self._connection.cursor())
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
 def get_db_conn():
+    if USE_POSTGRES:
+        database_url = os.environ.get("DATABASE_URL")
+        if not database_url:
+            raise RuntimeError(
+                "Falta DATABASE_URL para guardar los datos de Consentimientos."
+            )
+        import psycopg2
+        import psycopg2.extras
+
+        connection = psycopg2.connect(
+            database_url,
+            cursor_factory=psycopg2.extras.RealDictCursor,
+        )
+        return _PostgresConnection(connection)
+
     conn = sqlite3.connect(str(PATIENTS_DB))
     conn.row_factory = _row_to_dict
     return conn
@@ -234,10 +289,11 @@ def init_pacientes_table():
             )
         ''')
         # Agregar columna es_menor si no existe (migración)
-        try:
-            cur.execute("ALTER TABLE pacientes ADD COLUMN es_menor INTEGER DEFAULT 0")
-        except:
-            pass
+        if not USE_POSTGRES:
+            try:
+                cur.execute("ALTER TABLE pacientes ADD COLUMN es_menor INTEGER DEFAULT 0")
+            except sqlite3.OperationalError:
+                pass
         conn.commit()
     finally:
         conn.close()
@@ -275,10 +331,11 @@ def limpiar_archivos_antiguos():
             try:
                 mtime = datetime.fromtimestamp(f.stat().st_mtime)
                 if mtime < cutoff:
+                    storage.delete_path(f)
                     f.unlink()
                     eliminados += 1
-            except Exception:
-                pass
+            except OSError:
+                continue
     return eliminados
 
 def programar_limpieza_periodica():
@@ -345,7 +402,9 @@ def index():
 
 @app.route("/api/config", methods=["GET"])
 def api_get_config():
-    return jsonify(load_config())
+    config = load_config()
+    config.pop("admin_password", None)
+    return jsonify(config)
 
 @app.route("/api/config", methods=["POST"])
 def api_save_config():
@@ -542,7 +601,7 @@ def api_add_paciente():
         cur.execute(
             """INSERT INTO pacientes
                (nombre, cedula, fecha_nacimiento, lugar_expedicion, direccion, telefono, email, firma, es_menor)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""" + (" RETURNING id" if USE_POSTGRES else ""),
             (
                 nombre,
                 cedula,
@@ -555,8 +614,8 @@ def api_add_paciente():
                 es_menor,
             )
         )
+        new_id = cur.fetchone()["id"] if USE_POSTGRES else cur.lastrowid
         conn.commit()
-        new_id = cur.lastrowid
 
         # Guardar acudiente si viene en el payload
         acudiente_data = data.get("acudiente")
@@ -689,6 +748,7 @@ def upload_firma():
     fname = secure_filename(file.filename)
     dest = FIRMAS_DIR / fname
     file.save(str(dest))
+    storage.persist_path(dest)
     return jsonify({"filename": fname, "ok": True})
 
 @app.route("/api/firma-img/<filename>")
@@ -794,6 +854,7 @@ def api_plantillas_save():
         if destino.exists():
             return jsonify({"error": f"Ya existe una plantilla '{nombre}' en '{categoria}'"}), 409
         file.save(str(destino))
+        storage.persist_path(destino)
         return jsonify({"ok": True, "categoria": categoria, "nombre": nombre})
 
     elif modo == "editar":
@@ -815,10 +876,14 @@ def api_plantillas_save():
 
         if file and file.filename:
             file.save(str(destino))
+            storage.persist_path(destino)
             if origen != destino and origen.exists():
+                storage.delete_path(origen)
                 origen.unlink()
         elif origen != destino:
             shutil.move(str(origen), str(destino))
+            storage.persist_path(destino)
+            storage.delete_path(origen)
 
         cat_actual_dir = TEMPLATES_DIR / cat_actual
         if cat_actual_dir.exists() and not any(cat_actual_dir.glob("*.docx")):
@@ -842,6 +907,7 @@ def api_plantillas_delete():
     archivo = TEMPLATES_DIR / categoria / f"{nombre}.docx"
     if not archivo.exists():
         return jsonify({"error": "La plantilla no existe"}), 404
+    storage.delete_path(archivo)
     archivo.unlink()
 
     categoria_dir = TEMPLATES_DIR / categoria
@@ -937,7 +1003,7 @@ def api_generar():
     def get_firma_inline(nombre_firma):
         if not nombre_firma:
             return None
-        path = FIRMAS_DIR / nombre_firma
+        path = FIRMAS_DIR / secure_filename(nombre_firma)
         if not path.exists():
             return None
         try:
@@ -991,8 +1057,8 @@ def api_generar():
         return jsonify({"error": f"Error al renderizar plantilla: {e}"}), 500
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    pac_slug  = data["paciente"].replace(" ", "_")
-    proc_slug = plantilla_nombre.replace(" ", "_")
+    pac_slug  = secure_filename(data["paciente"].strip()) or "paciente"
+    proc_slug = secure_filename(plantilla_nombre) or "consentimiento"
     out_folder = Path(cfg["output_folder"]) / proc_slug
     out_folder.mkdir(parents=True, exist_ok=True)
 
@@ -1015,6 +1081,11 @@ def api_generar():
             docx_path.unlink()
         except:
             pass
+    else:
+        storage.persist_path(docx_path)
+
+    if pdf_ok:
+        storage.persist_path(pdf_path)
 
     agregar_historial(
         data["paciente"], data.get("cedula_paciente", ""),
@@ -1128,6 +1199,9 @@ def api_export_historial():
 
 @app.route('/api/salir', methods=['POST'])
 def api_salir():
+    if app.config.get("PORTAL_MODE"):
+        return jsonify({"ok": True, "redirect_url": "/portal"})
+
     def cerrar():
         os._exit(0)
     threading.Timer(1, cerrar).start()
