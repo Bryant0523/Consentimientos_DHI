@@ -15,6 +15,7 @@ const state = {
   pacienteActivo: null,
 };
 const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || '';
+const portalIsAdmin = document.body.dataset.portalIsAdmin === 'true';
 
 // ─── Init ────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', async () => {
@@ -34,7 +35,9 @@ async function loadAll() {
       api('api/medicos'),
       api('api/enfermeros'),
       api('api/pacientes'),
-      api('api/config'),
+      portalIsAdmin
+        ? api('api/config')
+        : Promise.resolve({ appearance: document.documentElement.dataset.theme }),
     ]);
     state.medicos    = med;
     state.enfermeros = enf;
@@ -42,18 +45,20 @@ async function loadAll() {
     state.config     = cfg;
     applyTheme(cfg.appearance === 'dark');
 
-    document.getElementById('outputFolder').value        = cfg.output_folder || '';
-    document.getElementById('hospitalName').value        = cfg.hospital_name || '';
-    document.getElementById('settingExportPdf').checked  = cfg.export_pdf  !== false;
-    document.getElementById('settingExportDocx').checked = cfg.export_docx !== false;
-    document.getElementById('retentionDays').value        = cfg.retention_days ?? 30; // ← agregado
+    if (portalIsAdmin) {
+      document.getElementById('outputFolder').value        = cfg.output_folder || '';
+      document.getElementById('hospitalName').value        = cfg.hospital_name || '';
+      document.getElementById('settingExportPdf').checked  = cfg.export_pdf  !== false;
+      document.getElementById('settingExportDocx').checked = cfg.export_docx !== false;
+      document.getElementById('retentionDays').value        = cfg.retention_days ?? 30;
+    }
 
     updateSummary();
     renderPersonal();
 
     scheduleBackgroundTask(() => {
       checkPdfStatus();
-      checkForUpdates();
+      if (portalIsAdmin) checkForUpdates();
     });
 
   } catch(e) {
@@ -713,8 +718,10 @@ function updateSummary() {
 
 // ─── Personal ────────────────────────────────────
 function renderPersonal() {
-  renderTable('medicosTbody',    state.medicos,    'medico');
-  renderTable('enfermerosTbody', state.enfermeros, 'enfermero');
+  if (portalIsAdmin) {
+    renderTable('medicosTbody',    state.medicos,    'medico');
+    renderTable('enfermerosTbody', state.enfermeros, 'enfermero');
+  }
   renderPacientes();
 }
 
@@ -916,7 +923,7 @@ function renderHistorial(rows) {
       <td>${escHtml(row.medico||'')}</td>
       <td>${escHtml(row.enfermero||'')}</td>
       <td>${hasPdf ? `<button class="btn btn-sm btn-ghost" onclick="abrirPdf(${idx})">📄 Ver</button>` : '<span class="no-firma">—</span>'}</td>
-      <td><button class="btn btn-sm btn-danger btn-icon" onclick="deleteHistorial(${idx})" title="Eliminar">🗑</button></td>`;
+      ${portalIsAdmin ? `<td><button class="btn btn-sm btn-danger btn-icon" onclick="deleteHistorial(${idx})" title="Eliminar">🗑</button></td>` : ''}`;
     tbody.appendChild(tr);
   });
 }
